@@ -1,0 +1,289 @@
+diff --git a/cconv.c b/cconv.c
+index e7bbfc53b..71d4d309c 100644
+--- a/cconv.c
++++ b/cconv.c
+@@ -82,6 +82,9 @@ int convert_thread_options_to_cpu(struct thread_options *o,
+ 	string_to_cpu(&o->ioengine, top->ioengine);
+ 	string_to_cpu(&o->mmapfile, top->mmapfile);
+ 	string_to_cpu(&o->read_iolog_file, top->read_iolog_file);
++	o->custom_iolog_type = le32_to_cpu(top->custom_iolog_type);
++	o->iolog_skip_lines = le64_to_cpu(top->iolog_skip_lines);
++	o->iolog_limit_lines = le64_to_cpu(top->iolog_limit_lines);
+ 	string_to_cpu(&o->write_iolog_file, top->write_iolog_file);
+ 	string_to_cpu(&o->merge_blktrace_file, top->merge_blktrace_file);
+ 	string_to_cpu(&o->bw_log_file, top->bw_log_file);
+@@ -396,6 +399,9 @@ void convert_thread_options_to_net(struct thread_options_pack *top,
+ 	string_to_net(top->ioengine, o->ioengine);
+ 	string_to_net(top->mmapfile, o->mmapfile);
+ 	string_to_net(top->read_iolog_file, o->read_iolog_file);
++	top->custom_iolog_type = cpu_to_le32(o->custom_iolog_type);
++	top->iolog_skip_lines = __cpu_to_le64(o->iolog_skip_lines);
++	top->iolog_limit_lines = __cpu_to_le64(o->iolog_limit_lines);
+ 	string_to_net(top->write_iolog_file, o->write_iolog_file);
+ 	string_to_net(top->merge_blktrace_file, o->merge_blktrace_file);
+ 	string_to_net(top->bw_log_file, o->bw_log_file);
+diff --git a/iolog.c b/iolog.c
+index dcf6083c7..4140880ac 100644
+--- a/iolog.c
++++ b/iolog.c
+@@ -154,6 +154,8 @@ static int ipo_special(struct thread_data *td, struct io_piece *ipo)
+ 		td_verror(td, ret, "iolog open file");
+ 		return -1;
+ 	case FIO_LOG_CLOSE_FILE:
++		if (td->o.custom_iolog_type && io_u_quiesce(td) < 0)
++			return -1;
+ 		td_io_close_file(td, f);
+ 		break;
+ 	case FIO_LOG_UNLINK_FILE:
+@@ -706,6 +708,136 @@ static int open_socket(const char *path)
+ 	return -1;
+ }
+ 
++static bool queue_csv_file_action(struct thread_data *td, int fileno,
++				  enum file_log_act action)
++{
++	struct io_piece *ipo = calloc(1, sizeof(*ipo));
++
++	if (!ipo)
++		return false;
++
++	init_ipo(ipo);
++	ipo->ddir = DDIR_INVAL;
++	ipo->fileno = fileno;
++	ipo->file_action = action;
++	queue_io_piece(td, ipo);
++	return true;
++}
++
++static bool parse_csv_io(const char *line, unsigned int type, enum fio_ddir *ddir,
++			 unsigned long long *offset, unsigned long long *len)
++{
++	char op;
++
++	if (sscanf(line, " %c,%llu,%llu", &op, offset, len) != 3 || !*len)
++		return false;
++
++	if (type == CUSTOM_IOLOG_ALI) {
++		if (op != 'R' && op != 'W')
++			return false;
++		*ddir = op == 'W' ? DDIR_WRITE : DDIR_READ;
++	} else {
++		if (op != '0' && op != '1')
++			return false;
++		if (*offset > UINT64_MAX / 512 || *len > UINT_MAX / 512)
++			return false;
++		*ddir = op == '1' ? DDIR_WRITE : DDIR_READ;
++		*offset *= 512;
++		*len *= 512;
++	}
++
++	return *len <= UINT_MAX && *offset % 512 == 0 && *len % 512 == 0;
++}
++
++static bool read_trace_csv(struct thread_data *td, FILE *f)
++{
++	struct thread_options *o = &td->o;
++	uint64_t skip = o->iolog_skip_lines, limit = o->iolog_limit_lines;
++	uint64_t seen = 0, used = 0, reads = 0, writes = 0;
++	uint64_t skipped = 0, clipped = 0, pages = 0;
++	struct fio_file *out;
++	char line[256];
++	int fileno;
++
++	if (!o->replay_redirect || !o->no_stall || o->read_iolog_chunked) {
++		log_err("CSV replay requires replay_redirect, replay_no_stall "
++			"and an unchunked log\n");
++		return false;
++	}
++
++	fileno = add_file(td, o->replay_redirect, td->subjob_number, 1);
++	if (fileno < 0)
++		return false;
++	out = td->files[fileno];
++	if (!fio_file_size_known(out) && td_io_get_file_size(td, out))
++		return false;
++	if (!out->real_file_size)
++		return false;
++
++	if (!queue_csv_file_action(td, fileno, FIO_LOG_ADD_FILE) ||
++	    !queue_csv_file_action(td, fileno, FIO_LOG_OPEN_FILE))
++		return false;
++
++	o->size = 0;
++	while ((!limit || used < limit) && fgets(line, sizeof(line), f)) {
++		unsigned long long offset, len;
++		struct io_piece *ipo;
++		enum fio_ddir ddir;
++
++		if ((!strchr(line, '\n') && !feof(f)) ||
++		    !parse_csv_io(line, o->custom_iolog_type, &ddir, &offset, &len))
++			return false;
++
++		if (seen++ < skip)
++			continue;
++		used++;
++		if ((o->replay_skip & (1u << ddir)) ||
++		    (ddir == DDIR_WRITE && read_only))
++			continue;
++
++		ipo = calloc(1, sizeof(*ipo));
++		if (!ipo)
++			return false;
++		init_ipo(ipo);
++		ipo->fileno = fileno;
++		ipo->ddir = ddir;
++		ipo->offset = offset;
++		ipo_bytes_align(o->replay_align, ipo);
++
++		if (ipo->offset >= out->real_file_size) {
++			free(ipo);
++			skipped++;
++			continue;
++		}
++		if (len > out->real_file_size - ipo->offset) {
++			len = out->real_file_size - ipo->offset;
++			clipped++;
++		}
++
++		ipo->len = len;
++		o->size += len;
++		if (len > o->max_bs[ddir])
++			o->max_bs[ddir] = len;
++		if (ddir == DDIR_WRITE) {
++			pages += ((ipo->offset & 4095) + len + 4095) / 4096;
++			writes++;
++		} else
++			reads++;
++		queue_io_piece(td, ipo);
++	}
++
++	if (ferror(f) || (limit && used != limit) || (!reads && !writes))
++		return false;
++	if (!queue_csv_file_action(td, fileno, FIO_LOG_CLOSE_FILE))
++		return false;
++
++	o->td_ddir = (reads ? TD_DDIR_READ : 0) | (writes ? TD_DDIR_WRITE : 0);
++	fprintf(stderr, "TRACE_RESULT reads=%" PRIu64 " writes=%" PRIu64
++		" skipped=%" PRIu64 " clipped=%" PRIu64 " pages=%" PRIu64 "\n",
++		reads, writes, skipped, clipped, pages);
++	return true;
++}
++
+ /*
+  * open iolog, check version, and call appropriate parser
+  */
+@@ -730,6 +862,13 @@ static bool init_iolog_read(struct thread_data *td, char *fname)
+ 	if (!f) {
+ 		perror("fopen read iolog");
+ 		return false;
++	}
++
++	if (td->o.custom_iolog_type) {
++		bool ok = read_trace_csv(td, f);
++
++		fclose(f);
++		return ok;
+ 	}
+ 
+ 	p = fgets(buffer, sizeof(buffer), f);
+diff --git a/options.c b/options.c
+index 337a3a52a..70b154c01 100644
+--- a/options.c
++++ b/options.c
+@@ -3585,6 +3585,27 @@ struct fio_option fio_options[FIO_MAX_OPTS] = {
+ 		.group	= FIO_OPT_G_IOLOG,
+ 	},
+ 	{
++		.name	= "custom_iolog_type",
++		.lname	= "CSV trace format",
++		.type	= FIO_OPT_STR,
++		.off1	= offsetof(struct thread_options, custom_iolog_type),
++		.help	= "Select the CSV format for read_iolog",
++		.parent	= "read_iolog",
++		.hide	= 1,
++		.category = FIO_OPT_C_IO,
++		.group	= FIO_OPT_G_IOLOG,
++		.posval = {
++			  { .ival = "alibaba",
++			    .oval = CUSTOM_IOLOG_ALI,
++			    .help = "Alibaba trace (byte offsets and lengths)",
++			  },
++			  { .ival = "tencent",
++			    .oval = CUSTOM_IOLOG_TENCENT,
++			    .help = "Tencent trace (512-byte sectors)",
++			  },
++		},
++	},
++	{
+ 		.name	= "read_iolog_chunked",
+ 		.lname	= "Read I/O log in parts",
+ 		.type	= FIO_OPT_BOOL,
+@@ -3592,6 +3613,30 @@ struct fio_option fio_options[FIO_MAX_OPTS] = {
+ 		.def	= "0",
+ 		.parent	= "read_iolog",
+ 		.help	= "Parse IO pattern in chunks",
++		.category = FIO_OPT_C_IO,
++		.group	= FIO_OPT_G_IOLOG,
++	},
++	{
++		.name	= "iolog_skip_lines",
++		.lname	= "CSV lines to skip",
++		.type	= FIO_OPT_ULL,
++		.off1	= offsetof(struct thread_options, iolog_skip_lines),
++		.def	= "0",
++		.parent	= "read_iolog",
++		.hide	= 1,
++		.help	= "Skip the first N requests, including reads and writes",
++		.category = FIO_OPT_C_IO,
++		.group	= FIO_OPT_G_IOLOG,
++	},
++	{
++		.name	= "iolog_limit_lines",
++		.lname	= "CSV replay length",
++		.type	= FIO_OPT_ULL,
++		.off1	= offsetof(struct thread_options, iolog_limit_lines),
++		.def	= "0",
++		.parent	= "read_iolog",
++		.hide	= 1,
++		.help	= "Replay N requests after skipping (0 = all remaining)",
+ 		.category = FIO_OPT_C_IO,
+ 		.group	= FIO_OPT_G_IOLOG,
+ 	},
+diff --git a/thread_options.h b/thread_options.h
+index 3abce7318..11c6b1853 100644
+--- a/thread_options.h
++++ b/thread_options.h
+@@ -71,6 +71,12 @@ struct zone_split {
+ #define NR_OPTS_SZ	(FIO_MAX_OPTS / (8 * sizeof(uint64_t)))
+ 
+ #define OPT_MAGIC	0x4f50544e
++
++enum custom_iolog_type {
++	CUSTOM_IOLOG_NONE = 0,
++	CUSTOM_IOLOG_ALI,
++	CUSTOM_IOLOG_TENCENT,
++};
+ 
+ struct thread_options {
+ 	int magic;
+@@ -294,6 +300,9 @@ struct thread_options {
+ 
+ 	char *read_iolog_file;
+ 	bool read_iolog_chunked;
++	unsigned int custom_iolog_type;
++	unsigned long long iolog_skip_lines;
++	unsigned long long iolog_limit_lines;
+ 	char *write_iolog_file;
+ 	char *merge_blktrace_file;
+ 	fio_fp64_t merge_blktrace_scalars[FIO_IO_U_LIST_MAX_LEN];
+@@ -625,6 +634,10 @@ struct thread_options_pack {
+ 	fio_fp64_t percentile_list[FIO_IO_U_LIST_MAX_LEN];
+ 
+ 	uint8_t read_iolog_file[FIO_TOP_STR_MAX];
++	uint32_t padding;
++	uint32_t custom_iolog_type;
++	uint64_t iolog_skip_lines;
++	uint64_t iolog_limit_lines;
+ 	uint8_t write_iolog_file[FIO_TOP_STR_MAX];
+ 	uint8_t merge_blktrace_file[FIO_TOP_STR_MAX];
+ 	fio_fp64_t merge_blktrace_scalars[FIO_IO_U_LIST_MAX_LEN];

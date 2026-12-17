@@ -1,0 +1,10 @@
+[seq-write]
+ioengine=libaio
+rw=write
+bs=256k
+blockalign=256k
+direct=1
+numjobs=1
+iodepth=256
+group_reporting=1
+size=100%

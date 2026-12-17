@@ -1,0 +1,7 @@
+[replay]
+ioengine=libaio
+iodepth=1024
+direct=1
+replay_no_stall=1
+replay_align=4k
+group_reporting=1
